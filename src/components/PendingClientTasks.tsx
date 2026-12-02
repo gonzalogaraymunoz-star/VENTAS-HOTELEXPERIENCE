@@ -10,6 +10,14 @@ type PendingTask={
   pax_name?:string|null;service_date?:string|null;requested_at?:string|null;
 };
 
+// Calendar-day grace period, shared by the list and all active counters.
+const HISTORICAL_GRACE_DAYS=7;
+const santiagoDay=()=>new Intl.DateTimeFormat('en-CA',{timeZone:'America/Santiago',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+function dayNumber(value:string){return Date.parse(value.slice(0,10)+'T00:00:00Z')/86400000}
+function isHistorical(lastDate:string|null|undefined,today:string){
+  return !!lastDate&&dayNumber(today)-dayNumber(lastDate)>HISTORICAL_GRACE_DAYS;
+}
+
 const priorityWeight:Record<string,number>={Alta:0,Media:1,Baja:2};
 
 function salesStepFor(taskKey:string){
@@ -48,6 +56,10 @@ export default function PendingClientTasks({scope}:{scope:'sales'|'operations'})
   const [tasks,setTasks]=useState<PendingTask[]>([]);
   const [dashboardOpen,setDashboardOpen]=useState(false);
   const [selectedLeadCode,setSelectedLeadCode]=useState<string|null>(null);
+  const [lastDates,setLastDates]=useState<Record<string,string|null>>({});
+  const [today,setToday]=useState(santiagoDay);
+  const [historyOpen,setHistoryOpen]=useState(false);
+  const [dateWarning,setDateWarning]=useState(false);
   const [loading,setLoading]=useState(false);
   const [query,setQuery]=useState('');
   const [roomQuery,setRoomQuery]=useState('');
@@ -55,6 +67,7 @@ export default function PendingClientTasks({scope}:{scope:'sales'|'operations'})
 
   async function refresh(){
     setLoading(true);
+    setToday(santiagoDay());
     const {data,error}=await supabase.from('client_pending_tasks_ui').select('*').eq('app_scope',scope).order('sort_order',{ascending:true}).limit(300);
     if(!error){
       const base=(data||[]) as PendingTask[];
@@ -66,6 +79,19 @@ export default function PendingClientTasks({scope}:{scope:'sales'|'operations'})
       ]);
       const serviceById=new Map((serviceResult.data||[]).map((row:any)=>[row.id,row]));
       const leadById=new Map((leadResult.data||[]).map((row:any)=>[row.id,row]));
+      // Fetch the actual last service for every reservation, not only services with pending tasks.
+      // Undated services or query errors keep a reservation in the active review queue.
+      if(scope==='sales'){
+        const results=await Promise.all(leadIds.map(async id=>{
+          const [latest,undated]=await Promise.all([
+            supabase.from('lead_services').select('fecha_servicio').eq('lead_id',id).not('fecha_servicio','is',null).order('fecha_servicio',{ascending:false}).limit(1).maybeSingle(),
+            supabase.from('lead_services').select('id').eq('lead_id',id).is('fecha_servicio',null).limit(1)
+          ]);
+          return {id,date:latest.error||undated.error||undated.data?.length?null:latest.data?.fecha_servicio||null,error:!!(latest.error||undated.error)};
+        }));
+        setLastDates(Object.fromEntries(results.map(row=>[row.id,row.date])));
+        setDateWarning(results.some(row=>row.error));
+      }
       setTasks(base.map(task=>{
         const service=task.lead_service_id?serviceById.get(task.lead_service_id):null;
         const lead=leadById.get(task.lead_id);
@@ -125,11 +151,16 @@ export default function PendingClientTasks({scope}:{scope:'sales'|'operations'})
     }).sort((a,b)=>(priorityWeight[a.rows[0]?.priority]??9)-(priorityWeight[b.rows[0]?.priority]??9)||taskDateValue(a.nearest)-taskDateValue(b.nearest)||a.code.localeCompare(b.code,'es'));
   },[tasks]);
 
+  const historicalGroups=useMemo(()=>scope==='sales'?allGroups.filter(group=>isHistorical(lastDates[group.rows[0].lead_id],today)):[],[scope,allGroups,lastDates,today]);
+  const historicalCodes=useMemo(()=>new Set(historicalGroups.map(group=>group.code)),[historicalGroups]);
+  const activeGroups=useMemo(()=>allGroups.filter(group=>!historicalCodes.has(group.code)),[allGroups,historicalCodes]);
+  const activeTasks=useMemo(()=>tasks.filter(task=>!historicalCodes.has(task.lead_code)),[tasks,historicalCodes]);
   const groups=useMemo(()=>{
     const q=query.trim().toLowerCase();
-    if(!q)return allGroups;
-    return allGroups.filter(group=>[group.code,group.paxName,...group.serviceCodes,...group.rows.flatMap(row=>[row.title,row.detail])].some(value=>String(value||'').toLowerCase().includes(q)));
-  },[allGroups,query]);
+    const visible=historyOpen?allGroups:activeGroups;
+    if(!q)return visible;
+    return visible.filter(group=>[group.code,group.paxName,...group.serviceCodes,...group.rows.flatMap(row=>[row.title,row.detail])].some(value=>String(value||'').toLowerCase().includes(q)));
+  },[allGroups,activeGroups,historyOpen,query]);
 
   const selectedGroup=useMemo(()=>selectedLeadCode?allGroups.find(group=>group.code===selectedLeadCode)||null:null,[allGroups,selectedLeadCode]);
   const roomTasks=useMemo(()=>{
@@ -143,11 +174,11 @@ export default function PendingClientTasks({scope}:{scope:'sales'|'operations'})
   },[selectedGroup,priority,roomQuery]);
 
   const priorities=['Todos','Alta','Media','Baja'];
-  const highCount=tasks.filter(task=>task.priority==='Alta').length;
+  const highCount=activeTasks.filter(task=>task.priority==='Alta').length;
 
   return <>
-    <button className={'pending-task-launcher '+(tasks.length?'has-items':'')} onClick={()=>{setSelectedLeadCode(null);setQuery('');setRoomQuery('');setPriority('Todos');setDashboardOpen(true)}} title="Abrir pendientes">
-      <BellRing size={18}/><span>Pendientes</span>{tasks.length>0&&<b>{tasks.length}</b>}
+    <button className={'pending-task-launcher '+(activeTasks.length?'has-items':'')} onClick={()=>{setSelectedLeadCode(null);setHistoryOpen(false);setQuery('');setRoomQuery('');setPriority('Todos');setDashboardOpen(true)}} title="Abrir pendientes">
+      <BellRing size={18}/><span>Pendientes</span>{activeTasks.length>0&&<b>{activeTasks.length}</b>}
     </button>
 
     {dashboardOpen&&<section className="pending-dashboard-shell pending-dashboard-full" role="dialog" aria-modal="true" aria-label={selectedGroup?'Sala de pendientes':'Reservas con pendientes'}>
@@ -168,18 +199,23 @@ export default function PendingClientTasks({scope}:{scope:'sales'|'operations'})
 
       {!selectedGroup?<>
         <div className="pending-dashboard-kpis">
-          <article><span>Reservas</span><strong>{groups.length}</strong><small>con trabajo comercial abierto</small></article>
-          <article><span>Pendientes</span><strong>{tasks.length}</strong><small>acciones por resolver</small></article>
+          <article><span>Reservas</span><strong>{activeGroups.length}</strong><small>con trabajo comercial abierto</small></article>
+          <article><span>Pendientes</span><strong>{activeTasks.length}</strong><small>acciones por resolver</small></article>
           <article><span>Alta prioridad</span><strong>{highCount}</strong><small>resolver primero</small></article>
         </div>
         <div className="pending-dashboard-toolbar pending-dashboard-toolbar-full pending-reservation-toolbar">
           <label><Search size={15}/><input value={query} onChange={event=>setQuery(event.target.value)} placeholder="Buscar código, pasajero, servicio o pendiente…"/></label>
         </div>
         <div className="pending-dashboard-list pending-reservation-body">
+          {scope==='sales'&&<div style={{marginBottom:12}}>
+            {dateWarning&&<p role="status">Algunas fechas no pudieron verificarse; esas reservas siguen activas.</p>}
+            <button type="button" className="pending-room-back" aria-expanded={historyOpen} onClick={()=>setHistoryOpen(v=>!v)}>{historyOpen?'Ocultar':'Ver'} pendientes históricos ({historicalGroups.length})</button>
+            <p>Histórico: más de {HISTORICAL_GRACE_DAYS} días desde el último servicio. Sin fecha verificable: revisar.</p>
+          </div>}
           {loading&&tasks.length===0?<div className="pending-dashboard-empty">Actualizando reservas…</div>:groups.length===0?<div className="pending-dashboard-empty"><CheckCircle2 size={25}/><strong>{tasks.length?'Sin coincidencias':'Todo al día'}</strong><span>{tasks.length?'Cambia la búsqueda.':'Los nuevos pendientes comerciales aparecerán aquí automáticamente.'}</span></div>:<div className="pending-reservation-grid">
             {groups.map((group,index)=><button type="button" className="pending-reservation-card" key={group.code} onClick={()=>{setSelectedLeadCode(group.code);setRoomQuery('');setPriority('Todos')}}>
               <span className="pending-reservation-top"><span className="pending-reservation-number">{String(index+1).padStart(2,'0')}</span><span className="pending-reservation-summary"><b>{group.rows.length}</b><small>pendientes</small></span></span>
-              <span className="pending-reservation-copy"><small>RESERVA</small><strong>{group.code}</strong><b>{group.paxName}</b>{group.serviceCodes.length>0&&<em>{group.serviceCodes.slice(0,3).join(' · ')}</em>}</span>
+              <span className="pending-reservation-copy"><small>{historicalCodes.has(group.code)?'HISTÓRICO':scope==='sales'&&!lastDates[group.rows[0].lead_id]?'REVISAR FECHA':'RESERVA'}</small><strong>{group.code}</strong><b>{group.paxName}</b>{group.serviceCodes.length>0&&<em>{group.serviceCodes.slice(0,3).join(' · ')}</em>}</span>
               <span className="pending-reservation-bottom"><span className="pending-reservation-date"><CalendarDays size={13}/>{group.nearest?formatTaskDate(group.nearest):'Sin fecha'}</span><span className="pending-reservation-open">Abrir sala <ChevronRight size={15}/></span></span>
             </button>)}
           </div>}
