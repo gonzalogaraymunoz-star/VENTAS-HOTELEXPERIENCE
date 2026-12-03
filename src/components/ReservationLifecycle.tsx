@@ -1,5 +1,7 @@
 import type { Lead, LeadService } from '../types';
 
+type LifecycleLead = Lead & { quote_sent_at?: string | null; quote_accepted_at?: string | null; itinerary_sent_at?: string | null };
+
 const tz = 'America/Santiago';
 function chileDate(value?: string | null) {
   if (!value) return '';
@@ -16,7 +18,7 @@ function label(value?: string | null) {
 function status(value?: string | null) { return String(value || '').trim().toLowerCase(); }
 
 // Read-only projection of the canonical reservation. Dates never prove execution or checkout.
-export default function ReservationLifecycle({ lead, services, scope }: { lead: Lead; services: LeadService[]; scope: 'sales' | 'operations' }) {
+export default function ReservationLifecycle({ lead, services, scope }: { lead: LifecycleLead; services: LeadService[]; scope: 'sales' | 'operations' }) {
   const rows = services.filter(service => service.lead_id === lead.id).slice().sort((a,b) => String(a.fecha_servicio || '9999').localeCompare(String(b.fecha_servicio || '9999')));
   const dates = rows.map(row => chileDate(row.fecha_servicio)).filter(Boolean).sort();
   const confirmed = rows.filter(row => ['confirmed','completed'].includes(status(row.booking_status)));
