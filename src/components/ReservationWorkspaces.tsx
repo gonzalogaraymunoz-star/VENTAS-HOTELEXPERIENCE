@@ -66,41 +66,66 @@ export function ReservationDashboard({
   </div>;
 }
 
+function commercialDate(value?: string | null) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Santiago', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
+  return ['year','month','day'].map(key => parts.find(part => part.type === key)?.value || '').join('-');
+}
+
 export function ReservationClientsWorkspace({ leads, services, hotels, sellers, onEditDraft, onOpenFicha, onUpdated }: { leads: Lead[]; services: LeadService[]; hotels: HotelPartner[]; sellers: SellerProfile[]; onEditDraft: (leadId: string) => void; onOpenFicha: (leadId?: string) => void; onUpdated: () => Promise<void>; }) {
   const [query, setQuery] = useState('');
+  const [commercialMonth, setCommercialMonth] = useState('');
+  const [order, setOrder] = useState<'arrival'|'commercial'>('arrival');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [status, setStatus] = useState('');
   const [hotelId, setHotelId] = useState('');
   const [sellerId, setSellerId] = useState('');
   const [editingClient, setEditingClient] = useState<Lead | null>(null);
-  const rows = useMemo(() => leads.filter(lead => {
+  const rows = useMemo(() => {
+    const today = commercialDate(new Date().toISOString());
+    const datesByLead = new Map<string, string[]>();
+    for (const service of services) {
+      if (!service.fecha_servicio || ['cancelled','expired'].includes(String(service.booking_status)) || String(service.estado_operacion || '').toLowerCase() === 'cancelado') continue;
+      const dates = datesByLead.get(service.lead_id) || [];
+      dates.push(service.fecha_servicio);
+      datesByLead.set(service.lead_id, dates);
+    }
+    const nextDate = (lead: Lead) => [lead.checkin || '', ...(datesByLead.get(lead.id) || [])].filter(date => date && date >= today).sort()[0] || '9999-99-99';
+    return leads.filter(lead => {
     const haystack = `${lead.codigo} ${lead.reserva} ${lead.reservation_reference || ''} ${lead.servicio} ${lead.contacto} ${lead.nationality || ''} ${lead.hotel_partners?.name || ''}`.toLowerCase();
-    const created = String(lead.created_at || '').slice(0, 10);
+    const created = commercialDate(lead.created_at);
     return haystack.includes(query.toLowerCase())
+      && (!commercialMonth || created.slice(0,7) === commercialMonth)
       && (!fromDate || created >= fromDate)
       && (!toDate || created <= toDate)
       && (!status || String(lead.estado || '') === status)
       && (!hotelId || lead.hotel_partner_id === hotelId)
       && (!sellerId || lead.assigned_to === sellerId);
-  }).sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || ''))), [leads, query, fromDate, toDate, status, hotelId, sellerId]);
+  }).sort((a,b) => (order === 'arrival' ? nextDate(a).localeCompare(nextDate(b)) : 0) || String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  }, [leads, services, query, commercialMonth, order, fromDate, toDate, status, hotelId, sellerId]);
   const servicesFor = (leadId: string) => services.filter(service => service.lead_id === leadId);
 
   return <div className="screen-stack">
     <section className="page-heading"><div><p className="eyebrow">CLIENTES</p><h1>Procesos comerciales y reservas</h1><p className="muted">Cada fila conserva la referencia, pax, productos y avance del mismo proceso. “Completar reserva” es el único handoff a Operaciones.</p></div></section>
     <div className="lf-index-filters">
       <div className="search-box"><Search size={17}/><input placeholder="Buscar código, referencia, cliente, producto, hotel…" value={query} onChange={event => setQuery(event.target.value)}/></div>
-      <label>Desde<input type="date" value={fromDate} onChange={event => setFromDate(event.target.value)}/></label>
-      <label>Hasta<input type="date" value={toDate} onChange={event => setToDate(event.target.value)}/></label>
+      <label>Mes comercial<input type="month" value={commercialMonth} onChange={event => setCommercialMonth(event.target.value)}/></label>
+      <label>Orden<select value={order} onChange={event => setOrder(event.target.value === 'commercial' ? 'commercial' : 'arrival')}><option value="arrival">Próxima llegada / servicio</option><option value="commercial">Ingreso comercial reciente</option></select></label>
+      <label>Desde (solicitud)<input type="date" value={fromDate} onChange={event => setFromDate(event.target.value)}/></label>
+      <label>Hasta (solicitud)<input type="date" value={toDate} onChange={event => setToDate(event.target.value)}/></label>
       <label>Estado<select value={status} onChange={event => setStatus(event.target.value)}><option value="">Todos</option>{Array.from(new Set(leads.map(lead => lead.estado).filter(Boolean))).sort().map(value => <option key={value} value={value}>{value}</option>)}</select></label>
       <label>Hotel<select value={hotelId} onChange={event => setHotelId(event.target.value)}><option value="">Todos</option>{hotels.map(hotel => <option key={hotel.id} value={hotel.id}>{hotel.name}</option>)}</select></label>
       <label>Vendedor<select value={sellerId} onChange={event => setSellerId(event.target.value)}><option value="">Todos</option>{sellers.map(seller => <option key={seller.id} value={seller.id}>{seller.full_name || seller.email}</option>)}</select></label>
-      <span>{rows.length} solicitudes</span><button className="button dark" onClick={() => onOpenFicha()}>Nueva ficha parcial</button>
+      <span>{rows.length} solicitudes visibles</span><button className="button dark" onClick={() => onOpenFicha()}>Nueva ficha parcial</button>
     </div>
-    <div className="table-shell lf-index-table-shell"><table><thead><tr><th>Ingreso</th><th>Código / referencia</th><th>Origen</th><th>Contacto</th><th>Arribo</th><th>Flujo</th><th>Productos</th><th>Total</th><th>Estado</th><th>Acción</th></tr></thead><tbody>{rows.map(lead => {
+    <p className="muted">El mes se calcula por ingreso de la solicitud (hora de Chile). La prioridad usa la próxima llegada o servicio registrado. Esta selección muestra los expedientes cargados, no constituye un cierre mensual.</p>
+    <div className="table-shell lf-index-table-shell"><table><thead><tr><th>Ingreso comercial</th><th>Código / referencia</th><th>Origen</th><th>Contacto</th><th>Llegada programada</th><th>Salida programada</th><th>Flujo</th><th>Productos</th><th>Total</th><th>Estado</th><th>Acción</th></tr></thead><tbody>{rows.map(lead => {
       const leadServices = servicesFor(lead.id);
       const confirmed = lead.estado === 'confirmado' || leadServices.some(service => ['confirmed', 'completed'].includes(String(service.booking_status)));
-      return <tr key={lead.id}><td>{lead.created_at ? new Date(lead.created_at).toLocaleDateString('es-CL') : 'Sin fecha'}<small>{lead.created_at ? new Date(lead.created_at).toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' }) : ''}</small></td><td><strong>{lead.codigo}</strong><small>{lead.reservation_reference || (confirmed ? 'Reserva confirmada' : 'Referencia pendiente')}</small></td><td>{lead.hotel_partners?.name || lead.canal || '—'}</td><td>{lead.contacto || 'Por completar'}<small>{lead.nationality || 'Nacionalidad pendiente'}</small></td><td>{lead.checkin || 'Por definir'}<small>{lead.stay_days != null ? `${lead.stay_days} días · ${lead.numero_pax || 1} pax` : `${lead.numero_pax || 1} pax`}</small></td><td><small>{flowLabel(confirmed ? 'completed' : lead.sales_stage)}</small></td><td>{leadServices.length}<small>{lead.servicio || 'Sin detalle'}</small></td><td>{clp(leadServices.reduce((sum, service) => sum + valueOf(service), 0))}</td><td><span className={`status status-${String(lead.estado || '').toLowerCase()}`}>{lead.estado}</span></td><td><div className="lf-index-row-actions"><button className="button ghost" onClick={() => onOpenFicha(lead.id)}>Ficha 360</button>{confirmed ? <button className="button ghost" onClick={() => setEditingClient(lead)}>Datos</button> : <button className="button dark" onClick={() => onEditDraft(lead.id)}>Continuar proceso</button>}</div></td></tr>;
+      return <tr key={lead.id}><td>{lead.created_at ? new Date(lead.created_at).toLocaleDateString('es-CL') : 'Sin fecha'}<small>{lead.created_at ? new Date(lead.created_at).toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' }) : ''}</small></td><td><strong>{lead.codigo}</strong><small>{lead.reservation_reference || (confirmed ? 'Reserva confirmada' : 'Referencia pendiente')}</small></td><td>{lead.hotel_partners?.name || lead.canal || '—'}</td><td>{lead.contacto || 'Por completar'}<small>{lead.nationality || 'Nacionalidad pendiente'}</small></td><td>{lead.checkin || 'Por definir'}<small>{lead.stay_days != null ? `${lead.stay_days} días · ${lead.numero_pax || 1} pax` : `${lead.numero_pax || 1} pax`}</small></td><td>{lead.checkout || 'Por verificar'}</td><td><small>{flowLabel(confirmed ? 'completed' : lead.sales_stage)}</small></td><td>{leadServices.length}<small>{lead.servicio || 'Sin detalle'}</small></td><td>{clp(leadServices.reduce((sum, service) => sum + valueOf(service), 0))}</td><td><span className={`status status-${String(lead.estado || '').toLowerCase()}`}>{lead.estado}</span></td><td><div className="lf-index-row-actions"><button className="button ghost" onClick={() => onOpenFicha(lead.id)}>Ficha 360</button>{confirmed ? <button className="button ghost" onClick={() => setEditingClient(lead)}>Datos</button> : <button className="button dark" onClick={() => onEditDraft(lead.id)}>Continuar proceso</button>}</div></td></tr>;
     })}</tbody></table>{!rows.length && <div className="empty-state">No hay coincidencias.</div>}</div>
     {editingClient && <ClientIntakeEditor lead={editingClient} onClose={() => setEditingClient(null)} onSaved={onUpdated}/>} 
   </div>;
