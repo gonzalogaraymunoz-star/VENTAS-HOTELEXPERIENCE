@@ -38,9 +38,13 @@ function isDashboardTest(lead: Lead) {
   const intake = (lead as Lead & { intake_request?: { test?: unknown } | null }).intake_request;
   return intake?.test === true || /prueba/i.test(lead.canal || '') || /^prueba/i.test((lead.reserva || '').trim());
 }
-function dashboardGuest(value?: string | null) {
+function dashboardGuest(value: string | null | undefined, lead: Lead) {
   const name = (value || '').trim();
-  return !name || /^(cliente por completar|acompa[ñn]ante\s+\d+)$/i.test(name) ? 'Sin nombre' : name;
+  const placeholder = /^(cliente por completar|acompa[ñn]ante\s+\d+)$/i;
+  if (name && !placeholder.test(name)) return name;
+  const reservation = (lead.reserva || '').trim();
+  if (!reservation || placeholder.test(reservation) || /^(FAU-|LAM-|SOL-|HAB-|LIN-|F360-|PRUEBA)/i.test(reservation) || reservation.toUpperCase() === (lead.codigo || '').trim().toUpperCase()) return 'Sin nombre';
+  return reservation;
 }
 function dashboardArrival(value?: string | null) {
   return value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value.split('-').reverse().join('/') : 'Fecha por confirmar';
@@ -72,7 +76,7 @@ export function ReservationDashboard({
               supabase.from('lead_services').select('fecha_servicio').eq('lead_id', lead.id).not('fecha_servicio', 'is', null).order('fecha_servicio', { ascending: true }).limit(1).maybeSingle(),
           ]);
           return [lead.id, {
-            name: primary.error ? 'Nombre por verificar' : dashboardGuest(primary.data?.full_name),
+            name: primary.error ? 'Nombre por verificar' : dashboardGuest(primary.data?.full_name, lead),
             arrival: lead.checkin || firstService.data?.fecha_servicio || null,
             dateError: Boolean(firstService.error),
           }] as const;
