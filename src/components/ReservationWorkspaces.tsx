@@ -1,7 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ArrowRight, CheckCircle2, CircleDollarSign, Clock3, FileText, Search } from 'lucide-react';
 import { clp } from '../lib/money';
 import { updateLeadStatus } from '../lib/sales';
+import { supabase } from '../lib/supabase';
 import type { Lead, LeadService, PaymentMovement } from '../types';
 import ClientIntakeEditor from './ClientIntakeEditor';
 
@@ -30,6 +31,20 @@ function flowLabel(stage?: string | null) {
   } as Record<string, string>)[String(stage || '')] || '01 · Cotización e ingreso';
 }
 
+// Dashboard-only identity and arrival: never substitute the creation date.
+type DashboardIdentity = { name: string; arrival: string | null; dateError: boolean };
+function isDashboardTest(lead: Lead) {
+  const intake = (lead as Lead & { intake_request?: { test?: unknown } | null }).intake_request;
+  return intake?.test === true || /prueba/i.test(lead.canal || '') || /^prueba/i.test((lead.reserva || '').trim());
+}
+function dashboardGuest(value?: string | null) {
+  const name = (value || '').trim();
+  return !name || /^(cliente por completar|acompa[ñn]ante\s+\d+)$/i.test(name) ? 'Sin nombre' : name;
+}
+function dashboardArrival(value?: string | null) {
+  return value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value.split('-').reverse().join('/') : 'Fecha por confirmar';
+}
+
 export function ReservationDashboard({
   leads, services, payments, onNew, onEdit, onClients, onPayments, onPipeline,
 }: {
@@ -39,6 +54,43 @@ export function ReservationDashboard({
   const drafts = useMemo(() => leads
     .filter(lead => lead.estado !== 'confirmado')
     .sort((a, b) => priorityRank(a.prioridad) - priorityRank(b.prioridad) || String(a.checkin || '9999').localeCompare(String(b.checkin || '9999'))), [leads]);
+  const dashboardDrafts = useMemo(() => drafts.filter(lead => !isDashboardTest(lead)), [drafts]);
+  const [identities, setIdentities] = useState<Record<string, DashboardIdentity>>({});
+
+  useEffect(() => {
+    let alive = true;
+    setIdentities({});
+    async function loadDashboardIdentities() {
+      // Bounded concurrent reads. Resolve the titular and the earliest service
+      // from the database rather than the globally capped services collection.
+      for (let start = 0; start < dashboardDrafts.length && alive; start += 10) {
+        const results = await Promise.all(dashboardDrafts.slice(start, start + 10).map(async lead => {
+          const [primary, firstService] = await Promise.all([
+            supabase.from('passengers').select('full_name').eq('lead_id', lead.id).eq('is_primary', true).order('passenger_code').order('id').limit(1).maybeSingle(),
+            lead.checkin ? Promise.resolve({ data: null, error: null }) :
+              supabase.from('lead_services').select('fecha_servicio').eq('lead_id', lead.id).not('fecha_servicio', 'is', null).order('fecha_servicio', { ascending: true }).limit(1).maybeSingle(),
+          ]);
+          return [lead.id, {
+            name: primary.error ? 'Nombre por verificar' : dashboardGuest(primary.data?.full_name),
+            arrival: lead.checkin || firstService.data?.fecha_servicio || null,
+            dateError: Boolean(firstService.error),
+          }] as const;
+        }));
+        if (alive) setIdentities(previous => ({ ...previous, ...Object.fromEntries(results) }));
+      }
+    }
+    void loadDashboardIdentities().catch(() => {
+      if (alive) setIdentities(previous => {
+        const next = { ...previous };
+        dashboardDrafts.forEach(lead => {
+          if (!next[lead.id]) next[lead.id] = { name: 'Nombre por verificar', arrival: lead.checkin || null, dateError: !lead.checkin };
+        });
+        return next;
+      });
+    });
+    return () => { alive = false; };
+  }, [dashboardDrafts]);
+
   const confirmed = services.filter(service => ['confirmed', 'completed'].includes(String(service.booking_status)));
   const pendingCollection = Array.from(new Set(confirmed.map(service => service.lead_id))).reduce((sum, leadId) => {
     const rows = confirmed.filter(service => service.lead_id === leadId);
@@ -56,11 +108,13 @@ export function ReservationDashboard({
       <button onClick={onPipeline} className="work-summary-card"><span><Clock3 size={17}/> En Operaciones</span><strong>{operationPending}</strong><small>servicios entregados pendientes</small><ArrowRight size={17}/></button>
     </section>
     <section className="work-panel"><header><div><p className="eyebrow">FLUJO COMERCIAL</p><h2>Continuar donde quedó cada reserva</h2></div><button onClick={onClients}>Ver todos <ArrowRight size={14}/></button></header><div className="work-list">
-      {drafts.slice(0, 8).map(lead => {
+      {dashboardDrafts.map(lead => {
         const rows = services.filter(service => service.lead_id === lead.id && service.booking_status === 'quoted');
-        return <article key={lead.id}><div className="work-row-main"><span className="work-code">{lead.codigo}</span><strong>{lead.reservation_reference || lead.contacto || 'Referencia por completar'}</strong><small>{flowLabel(lead.sales_stage)} · {lead.checkin || 'arribo pendiente'} · {lead.prioridad || 'Sin fecha'}</small></div><div className="work-row-money"><strong>{clp(rows.reduce((sum, row) => sum + valueOf(row), 0))}</strong><span>{lead.numero_pax || 1} pax · {rows.length} producto(s)</span></div><button className="button dark compact-action" onClick={() => onEdit(lead.id)}>Continuar</button></article>;
+        const identity = identities[lead.id];
+        const dateLabel = lead.checkin ? dashboardArrival(lead.checkin) : identity ? (identity.dateError ? 'Fecha por verificar' : dashboardArrival(identity.arrival)) : 'Verificando fecha…';
+        return <article key={lead.id}><div className="work-row-main"><span className="work-code">{lead.codigo}</span><strong>{identity?.name || 'Verificando nombre…'}</strong><small>Ingreso: {dateLabel} · {flowLabel(lead.sales_stage)} · {lead.prioridad || 'Sin fecha'}</small></div><div className="work-row-money"><strong>{clp(rows.reduce((sum, row) => sum + valueOf(row), 0))}</strong><span>{lead.numero_pax || 1} pax · {rows.length} producto(s)</span></div><button className="button dark compact-action" onClick={() => onEdit(lead.id)}>Continuar</button></article>;
       })}
-      {!drafts.length && <div className="work-empty"><CheckCircle2 size={20}/><strong>Sin procesos abiertos.</strong><span>Las reservas completadas ya están en Operaciones.</span></div>}
+      {!dashboardDrafts.length && <div className="work-empty"><CheckCircle2 size={20}/><strong>Sin procesos abiertos.</strong><span>Las reservas completadas ya están en Operaciones.</span></div>}
     </div></section>
   </div>;
 }
