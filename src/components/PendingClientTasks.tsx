@@ -7,7 +7,7 @@ import './PendingClientTasksV2.css';
 type PendingTask={
   task_key:string;app_scope:'sales'|'operations'|string;lead_id:string;lead_code:string;
   lead_service_id?:string|null;service_code?:string|null;priority:string;title:string;detail:string;sort_order:number;
-  pax_name?:string|null;checkin?:string|null;itinerary_start?:string|null;hotel_name?:string|null;identity_unverified?:boolean;service_date?:string|null;requested_at?:string|null;
+  is_test?:boolean;arrival_from_request?:boolean;pax_name?:string|null;checkin?:string|null;itinerary_start?:string|null;hotel_name?:string|null;identity_unverified?:boolean;service_date?:string|null;requested_at?:string|null;
 };
 
 // Calendar-day grace period, shared by the list and all active counters.
@@ -18,6 +18,14 @@ function isHistorical(lastDate:string|null|undefined,today:string){
   return !!lastDate&&dayNumber(today)-dayNumber(lastDate)>HISTORICAL_GRACE_DAYS;
 }
 
+function validDate(value:unknown):string|null{
+  if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(value))return null;
+  const d=new Date(value+'T00:00:00Z');
+  return Number.isFinite(d.getTime())&&d.toISOString().slice(0,10)===value?value:null;
+}
+const filterLabels=['Todas','Sin fecha','Próximos 7 días','Este mes','Histórico','Prioridad alta'] as const;
+type ReservationFilter=typeof filterLabels[number];
+type ReservationSort='asc'|'desc'|'priority'|'count';
 const priorityWeight:Record<string,number>={Alta:0,Media:1,Baja:2};
 
 function salesStepFor(taskKey:string){
@@ -66,7 +74,10 @@ export default function PendingClientTasks({scope}:{scope:'sales'|'operations'})
   const [selectedLeadCode,setSelectedLeadCode]=useState<string|null>(null);
   const [lastDates,setLastDates]=useState<Record<string,string|null>>({});
   const [today,setToday]=useState(santiagoDay);
-  const [historyOpen,setHistoryOpen]=useState(false);
+  const [filter,setFilter]=useState<ReservationFilter>('Todas');
+  const [hotelFilter,setHotelFilter]=useState('');
+  const [showTests,setShowTests]=useState(false);
+  const [sort,setSort]=useState<ReservationSort>('asc');
   const [dateWarning,setDateWarning]=useState(false);
   const [loading,setLoading]=useState(false);
   const [query,setQuery]=useState('');
@@ -83,13 +94,14 @@ export default function PendingClientTasks({scope}:{scope:'sales'|'operations'})
       const leadIds=Array.from(new Set(base.map(task=>task.lead_id).filter(Boolean))) as string[];
       const [serviceResult,leadResult]=await Promise.all([
         serviceIds.length?supabase.from('lead_services').select('id,fecha_servicio,created_at').in('id',serviceIds):Promise.resolve({data:[],error:null}),
-        leadIds.length?supabase.from('leads').select(scope==='sales'?'id,created_at,checkin,hotel_partners(name,partner_type)':'id,created_at').in('id',leadIds):Promise.resolve({data:[],error:null})
+        leadIds.length?supabase.from('leads').select(scope==='sales'?'id,created_at,checkin,intake_request,canal,reserva,hotel_partners(name,partner_type)':'id,created_at').in('id',leadIds):Promise.resolve({data:[],error:null})
       ]);
       const serviceById=new Map((serviceResult.data||[]).map((row:any)=>[row.id,row]));
       const leadById=new Map((leadResult.data||[]).map((row:any)=>[row.id,row]));
       // Fetch the actual last service for every reservation, not only services with pending tasks.
       // Undated services or query errors keep a reservation in the active review queue.
       const starts=new Map<string,string|null>();
+      const requestDates=new Set<string>();
       if(scope==='sales'){
         const results=await Promise.all(leadIds.map(async id=>{
           const [latest,undated,earliest]=await Promise.all([
@@ -98,17 +110,23 @@ export default function PendingClientTasks({scope}:{scope:'sales'|'operations'})
             supabase.from('lead_services').select('fecha_servicio').eq('lead_id',id).not('fecha_servicio','is',null).order('fecha_servicio',{ascending:true}).limit(1).maybeSingle()
           ]);
           const hasUndated=!!undated.data?.length;
-          const fallback=!latest.data&&!hasUndated?leadById.get(id)?.checkin:null;
-          return {id,date:latest.error||undated.error||hasUndated?null:latest.data?.fecha_servicio||fallback||null,start:earliest.error||undated.error||hasUndated?null:earliest.data?.fecha_servicio||fallback||null,error:!!(latest.error||undated.error||earliest.error)};
+          const lead=leadById.get(id);
+          const checkin=validDate(lead?.checkin);
+          const requestDate=validDate(lead?.intake_request?.date);
+          const earliestDate=earliest.error?null:validDate(earliest.data?.fecha_servicio);
+          const fromRequest=!checkin&&!earliest.error&&!earliestDate&&!!requestDate;
+          const arrival=checkin||earliestDate||(fromRequest?requestDate:null);
+          const fallback=!latest.data&&!hasUndated?(checkin||requestDate):null;
+          return {id,date:latest.error||undated.error||hasUndated?null:latest.data?.fecha_servicio||fallback||null,start:arrival,fromRequest,error:!!(latest.error||undated.error||earliest.error)};
         }));
         setLastDates(Object.fromEntries(results.map(row=>[row.id,row.date])));
-        results.forEach(row=>starts.set(row.id,row.start));
-        setDateWarning(results.some(row=>row.error));
+        results.forEach(row=>{starts.set(row.id,row.start);if(row.fromRequest)requestDates.add(row.id)});
+        setDateWarning(!!leadResult.error||results.some(row=>row.error));
       }
       setTasks(base.map(task=>{
         const service=task.lead_service_id?serviceById.get(task.lead_service_id):null;
         const lead=leadById.get(task.lead_id);
-        return {...task,checkin:lead?.checkin||null,itinerary_start:starts.get(task.lead_id)||null,hotel_name:lead?.hotel_partners?.partner_type==='hotel'?lead.hotel_partners.name||null:null,identity_unverified:scope==='sales'&&(!!leadResult.error||!lead),service_date:service?.fecha_servicio||null,requested_at:service?.created_at||lead?.created_at||null};
+        return {...task,is_test:lead?.intake_request?.test===true||/prueba/i.test(lead?.canal||'')||/^prueba/i.test((lead?.reserva||'').trim()),arrival_from_request:requestDates.has(task.lead_id),checkin:lead?.checkin||null,itinerary_start:starts.get(task.lead_id)||null,hotel_name:lead?.hotel_partners?.partner_type==='hotel'?lead.hotel_partners.name||null:null,identity_unverified:scope==='sales'&&(!!leadResult.error||!lead),service_date:service?.fecha_servicio||null,requested_at:service?.created_at||lead?.created_at||null};
       }));
     }
     setLoading(false);
@@ -155,6 +173,8 @@ export default function PendingClientTasks({scope}:{scope:'sales'|'operations'})
         code,
         paxName:scope==='sales'?(ordered.map(row=>guestName(row.pax_name)).find(Boolean)||'Sin nombre'):(ordered.find(row=>row.pax_name)?.pax_name||'Cliente por completar'),
         checkin:ordered[0].itinerary_start||null,
+        arrivalFromRequest:!!ordered[0].arrival_from_request,
+        isTest:ordered.some(row=>row.is_test),
         hotelName:ordered[0].hotel_name||null,
         identityUnverified:ordered.some(row=>row.identity_unverified),
         rows:ordered,
@@ -167,16 +187,34 @@ export default function PendingClientTasks({scope}:{scope:'sales'|'operations'})
     }).sort((a,b)=>(priorityWeight[a.rows[0]?.priority]??9)-(priorityWeight[b.rows[0]?.priority]??9)||taskDateValue(a.nearest)-taskDateValue(b.nearest)||a.code.localeCompare(b.code,'es'));
   },[tasks,scope]);
 
-  const historicalGroups=useMemo(()=>scope==='sales'?allGroups.filter(group=>isHistorical(lastDates[group.rows[0].lead_id],today)):[],[scope,allGroups,lastDates,today]);
-  const historicalCodes=useMemo(()=>new Set(historicalGroups.map(group=>group.code)),[historicalGroups]);
-  const activeGroups=useMemo(()=>allGroups.filter(group=>!historicalCodes.has(group.code)),[allGroups,historicalCodes]);
-  const activeTasks=useMemo(()=>tasks.filter(task=>!historicalCodes.has(task.lead_code)),[tasks,historicalCodes]);
+  const historicalCodes=useMemo(()=>new Set(scope==='sales'?allGroups.filter(group=>isHistorical(lastDates[group.rows[0].lead_id],today)).map(group=>group.code):[]),[scope,allGroups,lastDates,today]);
+  const eligibleGroups=useMemo(()=>allGroups.filter(group=>scope!=='sales'||showTests||!group.isTest),[allGroups,scope,showTests]);
+  const hotelLabel=(group:typeof allGroups[number])=>group.identityUnverified?'Hotel no verificable':group.hotelName||'Hotel sin registrar';
+  const hotels=useMemo(()=>Array.from(new Set(['Hotel sin registrar',...eligibleGroups.map(group=>hotelLabel(group))])).sort((a,b)=>a.localeCompare(b,'es')),[eligibleGroups]);
+  const activeTasks=useMemo(()=>eligibleGroups.filter(group=>!historicalCodes.has(group.code)).flatMap(group=>group.rows),[eligibleGroups,historicalCodes]);
   const groups=useMemo(()=>{
     const q=query.trim().toLowerCase();
-    const visible=historyOpen?allGroups:activeGroups;
-    if(!q)return visible;
-    return visible.filter(group=>[group.code,group.paxName,group.checkin,arrivalLabel(group.checkin),group.hotelName,...group.serviceCodes,...group.rows.flatMap(row=>[row.title,row.detail])].some(value=>String(value||'').toLowerCase().includes(q)));
-  },[allGroups,activeGroups,historyOpen,query]);
+    const visible=eligibleGroups.filter(group=>{
+      if(scope==='sales'){
+        const historical=historicalCodes.has(group.code);
+        const days=group.checkin?dayNumber(group.checkin)-dayNumber(today):null;
+        if(filter==='Histórico'?!historical:historical)return false;
+        if(filter==='Sin fecha'&&group.checkin)return false;
+        if(filter==='Próximos 7 días'&&(days===null||days<0||days>7))return false;
+        if(filter==='Este mes'&&(!group.checkin||group.checkin.slice(0,7)!==today.slice(0,7)))return false;
+        if(filter==='Prioridad alta'&&!group.high)return false;
+        if(hotelFilter&&hotelLabel(group)!==hotelFilter)return false;
+      }
+      return !q||[group.code,group.paxName,group.checkin,arrivalLabel(group.checkin),hotelLabel(group),...group.serviceCodes,...group.rows.flatMap(row=>[row.title,row.detail])].some(value=>String(value||'').toLowerCase().includes(q));
+    });
+    if(scope!=='sales')return visible;
+    const byDate=(a:typeof allGroups[number],b:typeof allGroups[number])=>{
+      if(!a.checkin||!b.checkin)return a.checkin?-1:b.checkin?1:0;
+      return (sort==='desc'?-1:1)*(dayNumber(a.checkin)-dayNumber(b.checkin));
+    };
+    return visible.sort((a,b)=>(sort==='priority'?(priorityWeight[a.rows[0]?.priority]??9)-(priorityWeight[b.rows[0]?.priority]??9):sort==='count'?b.rows.length-a.rows.length:0)||byDate(a,b)||a.code.localeCompare(b.code,'es'));
+  },[eligibleGroups,scope,historicalCodes,filter,hotelFilter,today,query,sort]);
+  const filteredTasks=useMemo(()=>groups.flatMap(group=>group.rows),[groups]);
 
   const selectedGroup=useMemo(()=>selectedLeadCode?allGroups.find(group=>group.code===selectedLeadCode)||null:null,[allGroups,selectedLeadCode]);
   const roomTasks=useMemo(()=>{
@@ -190,10 +228,10 @@ export default function PendingClientTasks({scope}:{scope:'sales'|'operations'})
   },[selectedGroup,priority,roomQuery]);
 
   const priorities=['Todos','Alta','Media','Baja'];
-  const highCount=activeTasks.filter(task=>task.priority==='Alta').length;
+  const highCount=filteredTasks.filter(task=>task.priority==='Alta').length;
 
   return <>
-    <button className={'pending-task-launcher '+(activeTasks.length?'has-items':'')} onClick={()=>{setSelectedLeadCode(null);setHistoryOpen(false);setQuery('');setRoomQuery('');setPriority('Todos');setDashboardOpen(true)}} title="Abrir pendientes">
+    <button className={'pending-task-launcher '+(activeTasks.length?'has-items':'')} onClick={()=>{setSelectedLeadCode(null);setFilter('Todas');setHotelFilter('');setSort('asc');setShowTests(false);setQuery('');setRoomQuery('');setPriority('Todos');setDashboardOpen(true)}} title="Abrir pendientes">
       <BellRing size={18}/><span>Pendientes</span>{activeTasks.length>0&&<b>{activeTasks.length}</b>}
     </button>
 
@@ -205,7 +243,7 @@ export default function PendingClientTasks({scope}:{scope:'sales'|'operations'})
         <div className="pending-dashboard-heading">
           <small>LINK VENTAS</small>
           <h2>{selectedGroup?'Sala de pendientes':'Reservas con pendientes'}</h2>
-          <p>{selectedGroup?(scope==='sales'?[selectedGroup.paxName,arrivalLabel(selectedGroup.checkin),selectedGroup.hotelName||'Hotel sin registrar'].join(' · '):selectedGroup.code+' · '+selectedGroup.paxName):'Elige una reserva y entra a su sala. Cada pendiente te lleva al lugar exacto donde se resuelve.'}</p>
+          <p>{selectedGroup?(scope==='sales'?[selectedGroup.paxName,arrivalLabel(selectedGroup.checkin)+(selectedGroup.arrivalFromRequest?' (pedido)':''),selectedGroup.hotelName||'Hotel sin registrar'].join(' · '):selectedGroup.code+' · '+selectedGroup.paxName):'Elige una reserva y entra a su sala. Cada pendiente te lleva al lugar exacto donde se resuelve.'}</p>
         </div>
         <div className="pending-dashboard-header-actions">
           <button className="pending-dashboard-refresh" type="button" onClick={()=>void refresh()}><RefreshCw size={14}/> Actualizar</button>
@@ -215,23 +253,30 @@ export default function PendingClientTasks({scope}:{scope:'sales'|'operations'})
 
       {!selectedGroup?<>
         <div className="pending-dashboard-kpis">
-          <article><span>Reservas</span><strong>{activeGroups.length}</strong><small>con trabajo comercial abierto</small></article>
-          <article><span>Pendientes</span><strong>{activeTasks.length}</strong><small>acciones por resolver</small></article>
+          <article><span>Reservas</span><strong>{groups.length}</strong><small>con trabajo comercial abierto</small></article>
+          <article><span>Pendientes</span><strong>{filteredTasks.length}</strong><small>acciones por resolver</small></article>
           <article><span>Alta prioridad</span><strong>{highCount}</strong><small>resolver primero</small></article>
         </div>
         <div className="pending-dashboard-toolbar pending-dashboard-toolbar-full pending-reservation-toolbar">
           <label><Search size={15}/><input value={query} onChange={event=>setQuery(event.target.value)} placeholder="Buscar huésped, ingreso, hotel o pendiente…"/></label>
         </div>
         <div className="pending-dashboard-list pending-reservation-body">
+          {scope==='sales'&&<div style={{display:'flex',flexWrap:'wrap',gap:8,alignItems:'center',marginBottom:12}}>
+            <div className="pending-priority-tabs" aria-label="Filtrar reservas">
+              {filterLabels.map(item=><button type="button" key={item} aria-pressed={filter===item} className={filter===item?'active':''} onClick={()=>setFilter(item)}>{item}</button>)}
+            </div>
+            <label>Hotel <select aria-label="Hotel" value={hotelFilter} onChange={e=>setHotelFilter(e.target.value)}><option value="">Todos los hoteles</option>{hotels.map(hotel=><option key={hotel} value={hotel}>{hotel}</option>)}</select></label>
+            <label>Orden <select aria-label="Orden" value={sort} onChange={e=>setSort(e.target.value as ReservationSort)}><option value="asc">Ingreso ascendente</option><option value="desc">Ingreso descendente</option><option value="priority">Prioridad</option><option value="count">Nº de pendientes</option></select></label>
+            <label style={{display:'inline-flex',alignItems:'center',gap:6}}><input type="checkbox" checked={showTests} onChange={e=>{setShowTests(e.target.checked);setHotelFilter('')}}/> Mostrar pruebas</label>
+          </div>}
           {scope==='sales'&&<div style={{marginBottom:12}}>
             {dateWarning&&<p role="status">Algunas fechas no pudieron verificarse; esas reservas siguen activas.</p>}
-            <button type="button" className="pending-room-back" aria-expanded={historyOpen} onClick={()=>setHistoryOpen(v=>!v)}>{historyOpen?'Ocultar':'Ver'} pendientes históricos ({historicalGroups.length})</button>
-            <p>Histórico: más de {HISTORICAL_GRACE_DAYS} días desde el último servicio o, si no hay servicios, desde el ingreso. Sin fecha verificable: revisar.</p>
+            <p>Histórico: más de {HISTORICAL_GRACE_DAYS} días desde el último servicio o, si no hay servicios, desde el ingreso (incluido el pedido si es la única fecha válida). Sin fecha verificable: revisar.</p>
           </div>}
           {loading&&tasks.length===0?<div className="pending-dashboard-empty">Actualizando reservas…</div>:groups.length===0?<div className="pending-dashboard-empty"><CheckCircle2 size={25}/><strong>{tasks.length?'Sin coincidencias':'Todo al día'}</strong><span>{tasks.length?'Cambia la búsqueda.':'Los nuevos pendientes comerciales aparecerán aquí automáticamente.'}</span></div>:<div className="pending-reservation-grid">
             {groups.map((group,index)=><button type="button" className="pending-reservation-card" key={group.code} onClick={()=>{setSelectedLeadCode(group.code);setRoomQuery('');setPriority('Todos')}}>
               <span className="pending-reservation-top"><span className="pending-reservation-number">{String(index+1).padStart(2,'0')}</span><span className="pending-reservation-summary"><b>{group.rows.length}</b><small>pendientes</small></span></span>
-              <span className="pending-reservation-copy"><small>{historicalCodes.has(group.code)?'HISTÓRICO':scope==='sales'&&!lastDates[group.rows[0].lead_id]?'REVISAR FECHA':'RESERVA'}</small>{scope==='sales'?<><strong>{group.paxName}</strong><b>{group.identityUnverified?'Sin fecha':arrivalLabel(group.checkin)}</b><em>{group.identityUnverified?'Hotel no verificable':group.hotelName||'Hotel sin registrar'}</em></>:<><strong>{group.code}</strong><b>{group.paxName}</b>{group.serviceCodes.length>0&&<em>{group.serviceCodes.slice(0,3).join(' · ')}</em>}</>}</span>
+              <span className="pending-reservation-copy"><small>{historicalCodes.has(group.code)?'HISTÓRICO':scope==='sales'&&!lastDates[group.rows[0].lead_id]?'REVISAR FECHA':'RESERVA'}</small>{scope==='sales'?<><strong>{group.paxName}</strong><b>{arrivalLabel(group.checkin)}{group.arrivalFromRequest?' · Fecha del pedido':''}</b><em>{group.identityUnverified?'Hotel no verificable':group.hotelName||'Hotel sin registrar'}</em></>:<><strong>{group.code}</strong><b>{group.paxName}</b>{group.serviceCodes.length>0&&<em>{group.serviceCodes.slice(0,3).join(' · ')}</em>}</>}</span>
               <span className="pending-reservation-bottom"><span className="pending-reservation-date"><CalendarDays size={13}/>{scope==='sales'?'Fecha de corte: '+(lastDates[group.rows[0].lead_id]?arrivalLabel(lastDates[group.rows[0].lead_id]):'Sin verificar'):(group.nearest?formatTaskDate(group.nearest):'Sin fecha')}</span><span className="pending-reservation-open">Abrir sala <ChevronRight size={15}/></span></span>
             </button>)}
           </div>}
@@ -239,7 +284,7 @@ export default function PendingClientTasks({scope}:{scope:'sales'|'operations'})
       </>:<>
         <div className="pending-room-summary">
           <button type="button" className="pending-room-back" onClick={()=>{setSelectedLeadCode(null);setRoomQuery('');setPriority('Todos')}}><ArrowLeft size={15}/> Reservas</button>
-          <div className="pending-room-identity"><small>RESERVA</small>{scope==='sales'?<><strong>{selectedGroup.paxName}</strong><span>{selectedGroup.identityUnverified?'Sin fecha':arrivalLabel(selectedGroup.checkin)}</span><em>{selectedGroup.identityUnverified?'Hotel no verificable':selectedGroup.hotelName||'Hotel sin registrar'}</em></>:<><strong>{selectedGroup.code}</strong><span>{selectedGroup.paxName}</span>{selectedGroup.serviceCodes.length>0&&<em>{selectedGroup.serviceCodes.join(' · ')}</em>}</>}</div>
+          <div className="pending-room-identity"><small>RESERVA</small>{scope==='sales'?<><strong>{selectedGroup.paxName}</strong><span>{arrivalLabel(selectedGroup.checkin)}{selectedGroup.arrivalFromRequest?' · Fecha del pedido':''}</span><em>{selectedGroup.identityUnverified?'Hotel no verificable':selectedGroup.hotelName||'Hotel sin registrar'}</em></>:<><strong>{selectedGroup.code}</strong><span>{selectedGroup.paxName}</span>{selectedGroup.serviceCodes.length>0&&<em>{selectedGroup.serviceCodes.join(' · ')}</em>}</>}</div>
           <div className="pending-room-stats"><span><b>{selectedGroup.rows.length}</b><small>Total</small></span><span><b>{selectedGroup.high}</b><small>Alta</small></span><span><b>{selectedGroup.medium}</b><small>Media</small></span><span><b>{selectedGroup.low}</b><small>Baja</small></span></div>
         </div>
         <div className="pending-dashboard-toolbar pending-room-toolbar">
