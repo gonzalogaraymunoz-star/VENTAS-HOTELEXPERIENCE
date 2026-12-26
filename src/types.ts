@@ -152,6 +152,7 @@ export type LeadService = {
   booking_status?: string | null;
   cancelled_at?: string | null;
   cancellation_source?: string | null;
+  reactivated_at?: string | null;
   pricing_status?: string | null;
   sales_channel?: string | null;
   seller_name?: string | null;
