@@ -63,3 +63,20 @@
   .ficha360-risk-sheet ol{font-size:9pt!important}
   .ficha360-risk-sheet h4{break-after:avoid}
 }
+
+/* Cancelación de un servicio: acción explícita, con fuente, sin borrar nada. */
+.ficha360-cancel-all{margin:0 0 6px}
+.ficha360-cancel-form{display:grid;gap:10px;border:1px solid #e0d2c2;background:#fdf8f1;border-radius:12px;padding:14px;margin:10px 0 4px}
+.ficha360-cancel-form label{display:grid;gap:8px;font-size:13px;font-weight:600}
+.ficha360-cancel-form textarea{width:100%;min-height:56px;border:1px solid #d5cec4;border-radius:9px;padding:9px 12px;background:white;color:#181715;font:inherit;line-height:1.5;resize:vertical;box-sizing:border-box}
+.ficha360-cancel-form p{margin:0;font-size:12px;color:#7a6a58}
+.ficha360-cancel-actions{display:flex;gap:8px;flex-wrap:wrap}
+.ficha360-person-cancelled{border-left:3px solid #b4432f;padding-left:12px}
+.ficha360-cancelled{display:grid;gap:6px;justify-items:start;margin:8px 0 0}
+.ficha360-cancelled-badge{margin:0;font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#b4432f}
+.ficha360-cancel-source{margin:0;font-size:13px;color:#3f3b35;overflow-wrap:anywhere}
+@media print{
+  .ficha360-cancel-form,.ficha360-cancel-all{display:none!important}
+  .ficha360-person-cancelled{border-left:2px solid #b4432f!important;padding-left:3mm!important}
+  .ficha360-cancelled-badge{color:#b4432f!important}
+}
