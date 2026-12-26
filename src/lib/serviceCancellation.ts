@@ -27,7 +27,7 @@ export function cancellationStampLabel(value?: string | null) {
   if (!value) return '';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '';
-  return new Intl.DateTimeFormat('es-CL', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(date);
+  return new Intl.DateTimeFormat('es-CL', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'America/Santiago' }).format(date);
 }
 
 export async function cancelServices(input: { serviceIds: string[]; source: string }): Promise<{ cancelled: number; cancelledAt: string }> {
@@ -49,12 +49,14 @@ export async function cancelServices(input: { serviceIds: string[]; source: stri
   return { cancelled, cancelledAt };
 }
 
-export async function reactivateService(input: { serviceId: string; leadIsConfirmed: boolean }): Promise<{ status: string }> {
+export async function reactivateService(input: { serviceId: string; leadIsConfirmed: boolean }): Promise<{ status: string; reactivatedAt: string }> {
   const status = input.leadIsConfirmed ? 'confirmed' : 'quoted';
+  const reactivatedAt = new Date().toISOString();
+  // Reactivar no borra el rastro: cancelled_at y cancellation_source quedan como historial.
   const { error } = await supabase
     .from('lead_services')
-    .update({ booking_status: status, cancelled_at: null, cancellation_source: null })
+    .update({ booking_status: status, reactivated_at: reactivatedAt })
     .eq('id', input.serviceId);
   if (error) throw error;
-  return { status };
+  return { status, reactivatedAt };
 }
