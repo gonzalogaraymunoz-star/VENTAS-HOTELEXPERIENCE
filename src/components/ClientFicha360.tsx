@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { supabase } from '../lib/supabase';
 import { emptyIntakePassenger, emptyRequest, intakeMissing, intakePayload, optionalAmount } from '../lib/clientIntake360';
 import { humanModality } from '../lib/salesFlow';
+import { cancellationStampLabel, cancelServices, isServiceCancelled, reactivateService, serviceStatusLabel } from '../lib/serviceCancellation';
 import type { IntakePassenger, IntakeRequest } from '../lib/clientIntake360';
 import type { Lead, LeadService, HotelPartner, SellerProfile } from '../types';
 import './ClientFicha360.css';
@@ -29,6 +30,11 @@ export default function ClientFicha360({ leadId, canEdit, hotels, sellers, onClo
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [cancelTarget, setCancelTarget] = useState('');
+  const [cancelSource, setCancelSource] = useState('');
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [cancelError, setCancelError] = useState('');
+  const [cancelNotice, setCancelNotice] = useState('');
   const [loaded, setLoaded] = useState(!leadId);
   const intakeFieldsRef = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
@@ -72,9 +78,43 @@ export default function ClientFicha360({ leadId, canEdit, hotels, sellers, onClo
     const names = servicePaxLinks.filter(link => String(link.lead_service_id || '') === serviceId).map(link => people.find(person => String(person.id || '') === String(link.passenger_id || ''))?.full_name?.trim() || '').filter(Boolean);
     return names.length ? names.join(', ') : 'Vínculo individual no registrado';
   };
-  const itineraryLine = (service: LeadService) => `${printableValue(service.fecha_servicio)} · ${printableValue(service.hora_inicio)} · ${printableValue(service.producto)} · ${printableValue(service.modality ? humanModality(service.modality) : '')} · ${service.numero_pax ?? 'Pendiente'} pax`;
+  const itineraryLine = (service: LeadService) => `${printableValue(service.fecha_servicio)} · ${printableValue(service.hora_inicio)} · ${printableValue(service.producto)} · ${printableValue(service.modality ? humanModality(service.modality) : '')} · ${service.numero_pax ?? 'Pendiente'} pax${isServiceCancelled(service) ? ' · CANCELADO' : ''}`;
   const confirmed = lead?.estado === 'confirmado' || linkedServices.some(service => ['confirmed','completed'].includes(String(service.booking_status)));
   const locked = confirmed || !canEdit || !loaded || busy || loading;
+  const openServices = linkedServices.filter(service => !isServiceCancelled(service));
+  const cancelAllowed = canEdit && loaded && !busy && !cancelBusy;
+  function startCancel(target: string) { setCancelTarget(target); setCancelSource(''); setCancelError(''); setCancelNotice(''); }
+  function stopCancel() { setCancelTarget(''); setCancelSource(''); setCancelError(''); }
+  async function applyCancel(ids: string[]) {
+    if (cancelBusy) return;
+    setCancelBusy(true); setCancelError(''); setCancelNotice('');
+    try {
+      const result = await cancelServices({ serviceIds: ids, source: cancelSource });
+      const source = cancelSource.trim();
+      setLinkedServices(current => current.map(service => ids.includes(service.id) ? { ...service, booking_status: 'cancelled', cancelled_at: result.cancelledAt, cancellation_source: source } : service));
+      setCancelNotice(result.cancelled === 1 ? 'Servicio marcado como cancelado. Queda visible con su estado y su fuente.' : `${result.cancelled} servicios marcados como cancelados con la misma fuente.`);
+      stopCancel();
+      await onSaved();
+    } catch (problem: unknown) {
+      setCancelError(problem instanceof Error ? problem.message : 'No se pudo registrar la cancelación. Revisa la ficha antes de repetir la acción.');
+    } finally { setCancelBusy(false); }
+  }
+  async function undoCancel(service: LeadService) {
+    if (cancelBusy) return;
+    setCancelBusy(true); setCancelError(''); setCancelNotice('');
+    try {
+      const result = await reactivateService({ serviceId: service.id, leadIsConfirmed: lead?.estado === 'confirmado' });
+      setLinkedServices(current => current.map(row => row.id === service.id ? { ...row, booking_status: result.status, cancelled_at: null, cancellation_source: null } : row));
+      setCancelNotice(`Servicio reactivado como ${serviceStatusLabel(result.status).toLowerCase()}. No se borró nada.`);
+      await onSaved();
+    } catch (problem: unknown) {
+      setCancelError(problem instanceof Error ? problem.message : 'No se pudo reactivar el servicio. Revisa la ficha antes de repetir la acción.');
+    } finally { setCancelBusy(false); }
+  }
+  function cancelForm(ids: string[], label: string) {
+    const ready = Boolean(cancelSource.trim()) && !cancelBusy;
+    return <div className="ficha360-cancel-form"><label>Fuente de la cancelación (mensaje, correo o enlace)<textarea rows={2} value={cancelSource} disabled={cancelBusy} placeholder="Ej.: Anulación de Fauna (Lidia), 26 dic 2026 13:26 · enlace al correo o mensaje" onChange={event => setCancelSource(event.target.value)}/></label><p>Sin fuente no se cancela. La fuente queda guardada junto al servicio y el servicio no se borra.</p><div className="ficha360-cancel-actions"><button className="button ghost" disabled={cancelBusy} onClick={stopCancel}>Volver</button><button className="button dark" disabled={!ready} onClick={() => void applyCancel(ids)}>{cancelBusy ? 'Guardando…' : label}</button></div></div>;
+  }
   function patchPerson(index: number, key: keyof IntakePassenger, value: string | boolean) { setPeople(current => current.map((person, row) => row === index ? { ...person, [key]: value } : person)); }
   async function save() {
     if (locked) return;
@@ -120,7 +160,7 @@ export default function ClientFicha360({ leadId, canEdit, hotels, sellers, onClo
     {loaded && <>
       <section className="ficha360-pending"><h2>{missing.length} datos pendientes</h2><p>Se puede guardar una ficha incompleta. Pendiente no equivale a cero, Pasaporte o ausencia de necesidades.</p><ul>{missing.map(item => <li key={item}>{item}</li>)}</ul></section>
       <section className="work-panel"><h2>Expediente</h2><div className="ficha360-grid"><label>Contacto del cliente<input value={contact} onChange={event => setContact(event.target.value)} disabled={locked} placeholder="Pendiente, no usar el remitente como contacto"/><span className="ficha360-print-value">{printableValue(contact)}</span></label><label>Hotel / origen<select value={hotelId} disabled={locked} onChange={event => setHotelId(event.target.value)}><option value="">Pendiente</option>{hotels.map(hotel => <option key={hotel.id} value={hotel.id}>{hotel.name}</option>)}</select><span className="ficha360-print-value">{printableValue(hotels.find(hotel => hotel.id === hotelId)?.name)}</span></label><label>Vendedor responsable<select value={sellerId} disabled={locked} onChange={event => setSellerId(event.target.value)}><option value="">Pendiente</option>{sellers.map(seller => <option key={seller.id} value={seller.id}>{seller.full_name || seller.email}</option>)}</select><span className="ficha360-print-value">{printableValue(sellers.find(seller => seller.id === sellerId)?.full_name || sellers.find(seller => seller.id === sellerId)?.email)}</span></label></div><p>Puedes completar origen y responsable aquí y guardar el mismo expediente. No se eligen automáticamente.</p></section>
-      {linkedServices.length > 0 && <section className="work-panel"><h2>Servicios del mismo expediente</h2><p>Se conservan los servicios y sus UUID. Guardar esta ficha no los reconstruye ni cambia su estado.</p>{linkedServices.map(service => <article className="ficha360-person" key={service.id}><h3>{service.producto}</h3><p>{service.fecha_servicio || 'Fecha pendiente'} · {service.booking_status || 'Estado pendiente'} · {service.numero_pax ?? 'Cantidad pendiente'} pax</p></article>)}</section>}
+      {linkedServices.length > 0 && <section className="work-panel"><h2>Servicios del mismo expediente</h2><p>Se conservan los servicios y sus UUID. Guardar esta ficha no los reconstruye ni cambia su estado. Cancelar es una acción explícita, servicio por servicio, con su fuente; el servicio no se borra y deja de contar como pendiente.</p>{openServices.length > 0 && <div className="ficha360-cancel-all">{cancelTarget === 'all' ? cancelForm(openServices.map(service => service.id), `Cancelar ${openServices.length} servicio${openServices.length === 1 ? '' : 's'}`) : <button className="button ghost" disabled={!cancelAllowed} onClick={() => startCancel('all')}>Cancelar todos los servicios ({openServices.length})</button>}</div>}{linkedServices.map(service => <article className={`ficha360-person${isServiceCancelled(service) ? ' ficha360-person-cancelled' : ''}`} key={service.id}><h3>{service.producto}</h3><p>{service.fecha_servicio || 'Fecha pendiente'} · {serviceStatusLabel(service.booking_status)} · {service.numero_pax ?? 'Cantidad pendiente'} pax</p>{isServiceCancelled(service) ? <div className="ficha360-cancelled"><p className="ficha360-cancelled-badge">Cancelado{cancellationStampLabel(service.cancelled_at) ? ` · ${cancellationStampLabel(service.cancelled_at)}` : ''}</p><p className="ficha360-cancel-source">Fuente: {service.cancellation_source || 'Sin fuente registrada'}</p><button className="button ghost" disabled={!cancelAllowed} onClick={() => void undoCancel(service)}>Reactivar servicio</button></div> : cancelTarget === service.id ? cancelForm([service.id], 'Marcar cancelado') : <button className="button ghost" disabled={!cancelAllowed} onClick={() => startCancel(service.id)}>Cancelar servicio</button>}</article>)}{cancelError && <div className="error-box" role="alert">{cancelError}</div>}{cancelNotice && <div role="status">{cancelNotice}</div>}</section>}
       <section className="work-panel"><h2>Solicitud recibida, todavía no confirmada</h2><div className="ficha360-grid" ref={intakeFieldsRef}>{field('Servicio', 'product')}{field('Modalidad', 'modality')}{field('Cantidad de pasajeros', 'pax', 'number')}{field('Fecha del servicio', 'date', 'date')}{field('Hora', 'time', 'time')}{field('Recogida', 'pickup')}{field('Idioma', 'language')}{field('Tarifa acordada', 'agreedPrice', 'number')}{field('Moneda informada', 'currency')}{field('Fuente y relación con la solicitud', 'sourceNote')}</div><p>Estos datos describen lo recibido. No crean servicios confirmados, cotizaciones ni cargos.</p></section>
       <section className="work-panel"><h2>Pasajeros</h2><p>No se escoge pasajero principal por el orden de ingreso. Escribe las declaraciones de alimentación y necesidades tal como fueron recibidas, o déjalas pendientes.</p>{people.map((person, index) => <article className="ficha360-person" key={person.id || index}><h3>Pasajero {index + 1}</h3><div className="ficha360-grid">{([
         ['full_name', 'Nombre completo', 'text'], ['email', 'Email', 'email'], ['phone', 'Teléfono', 'tel'], ['nationality', 'Nacionalidad', 'text'], ['document_type', 'Tipo de documento', 'text'], ['document_number', 'Número de documento', 'text'], ['birth_date', 'Fecha de nacimiento', 'date'], ['dietary_restrictions', 'Declaración de alimentación', 'text'], ['medical_notes', 'Declaración de necesidades especiales', 'text'], ['disability_type', 'Apoyos de accesibilidad', 'text'],
